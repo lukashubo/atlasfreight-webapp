@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>Atlasfreight — Bid</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  :root { --blue:#2563eb; --green:#22c55e; --red:#ef4444; --orange:#f59e0b; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin:0; height:100%; font-family:-apple-system,Segoe UI,Roboto,sans-serif;
+               background: var(--tg-theme-bg-color,#fff); color: var(--tg-theme-text-color,#111); }
+  #wrap { display:flex; flex-direction:column; height:100%; }
+  .pad { padding:12px 14px; }
+  .fields { display:flex; gap:12px; }
+  .field { flex:1; }
+  .field label { font-size:12px; color:#888; display:block; margin-bottom:2px; }
+  .field input { width:100%; font-size:20px; padding:6px 2px; border:none; border-bottom:1px solid #ddd;
+                 background:transparent; color:inherit; outline:none; }
+  .field input:focus { border-bottom-color: var(--blue); }
+  #offer { width:100%; margin-top:12px; padding:15px; font-size:17px; font-weight:600; color:#fff;
+           background: var(--blue); border:none; border-radius:12px; opacity:.55; }
+  #offer.ready { opacity:1; }
+  #meta { font-size:12px; color:#888; margin-top:8px; line-height:1.5; }
+  #map { flex:1; min-height:240px; }
+  .legend { position:absolute; z-index:500; right:10px; top:10px; background:#fff; border-radius:8px;
+            padding:6px 8px; font-size:11px; box-shadow:0 1px 4px rgba(0,0,0,.2); }
+  .dot { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:4px; vertical-align:middle; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div class="pad">
+    <div class="fields">
+      <div class="field"><label>Total Price ($)</label><input id="total" type="number" inputmode="decimal" placeholder="0" /></div>
+      <div class="field"><label>Rate / Mile ($)</label><input id="rpm" type="number" inputmode="decimal" placeholder="0.00" /></div>
+    </div>
+    <button id="offer" disabled>Make Offer</button>
+    <div id="meta"></div>
+  </div>
+  <div style="position:relative; flex:1;">
+    <div class="legend">
+      <span class="dot" style="background:#1e90ff"></span>Truck<br/>
+      <span class="dot" style="background:#22c55e"></span>Pickup<br/>
+      <span class="dot" style="background:#ef4444"></span>Delivery
+    </div>
+    <div id="map"></div>
+  </div>
+</div>
+<script>
+const tg = window.Telegram?.WebApp; if (tg) { tg.ready(); tg.expand(); }
+const q = new URLSearchParams(location.search);
+const num = (k) => { const v = parseFloat(q.get(k)); return Number.isFinite(v) ? v : null; };
+const P = {
+  token: q.get('token') || '',
+  miles: num('miles') || 0,
+  truck: [num('tlat'), num('tlng')],
+  pick:  [num('plat'), num('plng')],
+  del:   [num('dlat'), num('dlng')],
+  from: q.get('from') || 'Truck', to: q.get('to') || 'Delivery',
+  unit: q.get('truck') || 'Truck',
+};
+
+document.getElementById('meta').textContent =
+  `${P.unit} · ${P.miles} loaded mi  ·  ${P.from} → ${P.to}`;
+
+// ---- price linking (total <-> per-mile via miles) ----
+const totalEl = document.getElementById('total');
+const rpmEl = document.getElementById('rpm');
+const offer = document.getElementById('offer');
+function refresh() {
+  const t = parseFloat(totalEl.value);
+  offer.classList.toggle('ready', Number.isFinite(t) && t > 0);
+  offer.disabled = !(Number.isFinite(t) && t > 0);
+}
+totalEl.addEventListener('input', () => {
+  const t = parseFloat(totalEl.value);
+  if (Number.isFinite(t) && P.miles > 0) rpmEl.value = (t / P.miles).toFixed(2);
+  refresh();
+});
+rpmEl.addEventListener('input', () => {
+  const r = parseFloat(rpmEl.value);
+  if (Number.isFinite(r) && P.miles > 0) totalEl.value = Math.round(r * P.miles);
+  refresh();
+});
+offer.addEventListener('click', () => {
+  const total = parseFloat(totalEl.value);
+  if (!Number.isFinite(total) || total <= 0) return;
+  const payload = JSON.stringify({ token: P.token, total: Math.round(total) });
+  if (tg) { tg.sendData(payload); tg.close(); }
+  else { alert('Offer: ' + payload); }
+});
+
+// ---- map ----
+const valid = (c) => Array.isArray(c) && Number.isFinite(c[0]) && Number.isFinite(c[1]);
+const map = L.map('map', { zoomControl: true, attributionControl: false });
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 18 }).addTo(map);
+const pts = [];
+function marker(c, color, label) {
+  if (!valid(c)) return;
+  L.circleMarker(c, { radius: 9, color: '#fff', weight: 2, fillColor: color, fillOpacity: 1 })
+    .addTo(map).bindPopup(label);
+  pts.push(c);
+}
+marker(P.truck, '#1e90ff', 'Truck — ' + P.from);
+marker(P.pick, '#22c55e', 'Pickup');
+marker(P.del, '#ef4444', 'Delivery');
+if (pts.length) map.fitBounds(pts, { padding: [40, 40] });
+else map.setView([39.5, -98.35], 4);
+
+// real road routes via OSRM (browser), fallback to straight lines
+async function leg(a, b, color, weight) {
+  if (!valid(a) || !valid(b)) return;
+  try {
+    const url = `https://router.project-osrm.org/route/v1/driving/${a[1]},${a[0]};${b[1]},${b[0]}?overview=full&geometries=geojson`;
+    const r = await fetch(url); const j = await r.json();
+    if (j.code === 'Ok') {
+      const line = j.routes[0].geometry.coordinates.map(([lon, lat]) => [lat, lon]);
+      L.polyline(line, { color, weight }).addTo(map); return;
+    }
+  } catch (e) {}
+  L.polyline([a, b], { color, weight, dashArray: '6' }).addTo(map);
+}
+(async () => {
+  await leg(P.truck, P.pick, '#f59e0b', 4);  // deadhead
+  await leg(P.pick, P.del, '#2563eb', 5);    // loaded
+})();
+</script>
+</body>
+</html>
